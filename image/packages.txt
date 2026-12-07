@@ -1,0 +1,9 @@
+# Packages added to the stock image (one per line). Versions are recorded in the build manifest.
+overlayroot
+usbutils
+libusb-1.0-0
+rsync
+tmux
+# ADS-B module (off until enabled): RTL-SDR tools and the readsb decoder, both from Debian
+rtl-sdr
+readsb

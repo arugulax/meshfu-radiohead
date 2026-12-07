@@ -1,0 +1,165 @@
+#!/bin/bash
+# Radio head first boot. Runs once, before the network comes up, with the system still writable.
+# Reads /boot/firmware/radiohead.conf (optional) and /boot/firmware/authorized_keys (optional),
+# configures the box, grows the data partition, then turns on the read-only system and reboots.
+#
+# Needs no network. If anything fails, it writes the reason to
+# /boot/firmware/radiohead-firstboot-error.txt, leaves itself armed and leaves the system writable,
+# so the next boot tries again. SSH (keys only) still starts, so the box is reachable by cable.
+
+set -u
+BOOT=/boot/firmware
+CONF=$BOOT/radiohead.conf
+ERRF=$BOOT/radiohead-firstboot-error.txt
+ETC=/etc/radiohead
+. $ETC/build.env
+ADMIN=${ADMIN_USER:-radiohead}
+
+log() { echo "radiohead-firstboot: $*"; }
+errors=()
+fail() { errors+=("$*"); log "ERROR: $*"; }
+
+mount -o remount,rw $BOOT 2>/dev/null || true
+rm -f $ERRF
+
+# ---- 1. read the config: KEY=VALUE lines, known keys only -------------------------------------
+declare -A C=()
+ALLOWED="HOSTNAME TIMEZONE WIFI_COUNTRY WIFI_SSID WIFI_PSK SERVER_ADDR NTP_SERVER MGMT_ALLOW ADMIN_PASSWORD_HASH"
+if [ -f $CONF ]; then
+  n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n+1)); line=${line%$'\r'}
+    case "$line" in ''|'#'*) continue;; esac
+    if [[ "$line" != *=* ]]; then fail "radiohead.conf line $n: not KEY=VALUE"; continue; fi
+    k=${line%%=*}; v=${line#*=}
+    if [[ " $ALLOWED " != *" $k "* ]]; then fail "radiohead.conf line $n: unknown key '$k'"; continue; fi
+    if [ -n "${C[$k]+x}" ]; then fail "radiohead.conf line $n: '$k' given twice"; continue; fi
+    C[$k]=$v
+  done < $CONF
+fi
+get() { echo "${C[$1]:-${2:-}}"; }
+
+valid_cidr() { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/([0-9]|[12][0-9]|3[0-2]))?$ ]]; }
+
+# ---- 2. hostname --------------------------------------------------------------------------------
+host=$(get HOSTNAME "${DEFAULT_HOSTNAME:-radiohead}")
+if [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]; then
+  echo "$host" > /etc/hostname
+  sed -i '/^127\.0\.1\.1[[:space:]]/d' /etc/hosts; echo "127.0.1.1 $host" >> /etc/hosts
+  hostname "$host" 2>/dev/null || true
+else fail "HOSTNAME '$host' is not a valid host name"; fi
+
+# ---- 3. time zone and radio country -------------------------------------------------------------
+tz=$(get TIMEZONE "${DEFAULT_TIMEZONE:-Etc/UTC}")
+if [ -f "/usr/share/zoneinfo/$tz" ]; then ln -sfn "/usr/share/zoneinfo/$tz" /etc/localtime; echo "$tz" > /etc/timezone
+else fail "TIMEZONE '$tz' is not a known zone"; fi
+cc=$(get WIFI_COUNTRY "${DEFAULT_COUNTRY:-US}")
+if [[ "$cc" =~ ^[A-Z]{2}$ ]]; then
+  # same mechanism Raspberry Pi OS uses: the regulatory domain on the kernel command line
+  sed -i -e 's/ cfg80211\.ieee80211_regdom=[A-Z]*//' -e "s/\$/ cfg80211.ieee80211_regdom=$cc/" $BOOT/cmdline.txt
+  rfkill unblock wifi 2>/dev/null || true
+  for f in /var/lib/systemd/rfkill/*:wlan; do [ -e "$f" ] && echo 0 > "$f"; done
+  # NetworkManager keeps its own Wi-Fi switch, and the stock system ships it off
+  install -d -m 700 /var/lib/NetworkManager
+  printf '[main]\nNetworkingEnabled=true\nWirelessEnabled=true\nWWANEnabled=true\n' > /var/lib/NetworkManager/NetworkManager.state
+else fail "WIFI_COUNTRY '$cc' must be two capital letters"; fi
+
+# ---- 4. SSH: host keys and who may log in ------------------------------------------------------
+[ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null || fail "could not create SSH host keys"
+home=$(getent passwd "$ADMIN" | cut -d: -f6)
+install -d -m 700 -o "$ADMIN" -g "$ADMIN" "$home/.ssh"
+touch "$home/.ssh/authorized_keys"
+if [ -f $BOOT/authorized_keys ]; then
+  while IFS= read -r key || [ -n "$key" ]; do
+    key=${key%$'\r'}
+    case "$key" in ''|'#'*) continue;; esac
+    if printf '%s\n' "$key" | ssh-keygen -l -f /dev/stdin >/dev/null 2>&1; then
+      grep -qxF "$key" "$home/.ssh/authorized_keys" || printf '%s\n' "$key" >> "$home/.ssh/authorized_keys"
+    else fail "authorized_keys: a line is not a valid public key"; fi
+  done < $BOOT/authorized_keys
+fi
+chown "$ADMIN:$ADMIN" "$home/.ssh/authorized_keys"; chmod 600 "$home/.ssh/authorized_keys"
+[ -s "$home/.ssh/authorized_keys" ] || fail "no SSH public key is installed: nobody could log in"
+ph=$(get ADMIN_PASSWORD_HASH)
+if [ -n "$ph" ]; then
+  # console login only; sshd never accepts passwords
+  if [[ "$ph" =~ ^\$(6|y|2b)\$ ]]; then usermod -p "$ph" "$ADMIN"; else fail "ADMIN_PASSWORD_HASH is not a crypt hash"; fi
+fi
+
+# ---- 5. who may reach SSH and the radio ports --------------------------------------------------
+srv=$(get SERVER_ADDR "${DEFAULT_SERVER_ADDR:-}")
+extra=$(get MGMT_ALLOW "${DEFAULT_MGMT_ALLOW:-}")
+allow="$srv $extra"
+els=""; addr_bad=0
+for a in ${allow//,/ }; do
+  if valid_cidr "$a"; then els="$els${els:+, }$a"; else addr_bad=1; fail "address '$a' is not an IPv4 address or network"; fi
+done
+# one bad address keeps the whole built-in list: never half-apply who may log in
+if [ -n "$els" ] && [ $addr_bad = 0 ]; then
+  printf 'elements = { %s }\n' "$els" > $ETC/nft-mgmt.nft.new
+  cp $ETC/nft-mgmt.nft $ETC/nft-mgmt.nft.old; mv $ETC/nft-mgmt.nft.new $ETC/nft-mgmt.nft
+  if ! nft -c -f /etc/nftables.conf 2>/dev/null; then mv $ETC/nft-mgmt.nft.old $ETC/nft-mgmt.nft; fail "firewall rules did not validate; kept the defaults"; fi
+  rm -f $ETC/nft-mgmt.nft.old
+fi
+if [ $addr_bad = 0 ] && [ -n "$srv" ]; then echo "${srv%%/*}" > $ETC/server-addr; fi
+
+# ---- 5b. time: from the given time server only; never an internet pool ----------------------------
+ntp=$(get NTP_SERVER)
+if [ -n "$ntp" ]; then
+  if [[ "$ntp" =~ ^[A-Za-z0-9.-]{1,253}$ ]]; then
+    sed -i "s/^NTP=.*/NTP=$ntp/" /etc/systemd/timesyncd.conf.d/10-radiohead.conf
+  else fail "NTP_SERVER '$ntp' is not a host name or address"; fi
+fi
+
+# ---- 6. network profiles (kept on the data partition) -----------------------------------------
+# Ethernet: DHCP first, then a link-local address for a cable straight to a laptop or server.
+install -d -m 700 /data/radiohead/nm
+for f in $ETC/nm-defaults/*.nmconnection; do
+  [ -e "/data/radiohead/nm/$(basename "$f")" ] || install -m 600 "$f" /data/radiohead/nm/
+done
+# Wi-Fi: joined only when both a network name and a key are given (or later: radiohead-wifi-key set).
+ssid=$(get WIFI_SSID "${DEFAULT_WIFI_SSID:-}"); psk=$(get WIFI_PSK)
+if [ -n "$ssid" ] && [ -n "$psk" ]; then
+  if [ ${#ssid} -gt 32 ]; then fail "WIFI_SSID is longer than 32 characters"
+  elif ! out=$(printf '%s\n' "$psk" | /usr/local/sbin/radiohead-wifi-key set "$ssid" 2>&1); then fail "WIFI_PSK: $out"
+  fi
+fi
+unset psk
+
+# ---- 7. data partition: take the rest of the card ----------------------------------------------
+rootsrc=$(findmnt -n -o SOURCE /)
+disk=/dev/$(lsblk -n -o PKNAME "$rootsrc" 2>/dev/null | head -1)
+datapart=$(findmnt -n -o SOURCE /data 2>/dev/null)
+if [ -b "$disk" ] && [ -b "$datapart" ]; then
+  pnum=$(cat /sys/class/block/$(basename "$datapart")/partition 2>/dev/null)
+  if [ -n "$pnum" ]; then
+    echo ", +" | sfdisk --no-reread --force -N "$pnum" "$disk" >/dev/null 2>&1
+    partx -u "$disk" >/dev/null 2>&1 || partprobe "$disk" >/dev/null 2>&1 || true
+    resize2fs "$datapart" >/dev/null 2>&1 || fail "could not grow the data partition"
+  fi
+else
+  log "no separate data partition found (ok in a build test)"
+fi
+install -d -m 755 /data/radiohead /data/log
+# the saved clock lives on the data partition, so time never falls back to the image's build date
+install -d -m 755 -o systemd-timesync -g systemd-timesync /data/timesync 2>/dev/null || install -d -m 755 /data/timesync
+
+# ---- 8. finish -----------------------------------------------------------------------------------
+if [ -f $CONF ]; then
+  # never leave the Wi-Fi key or a password hash readable on the FAT partition
+  sed -i -E 's/^(WIFI_PSK|ADMIN_PASSWORD_HASH)=.*/\1=/' $CONF
+fi
+if [ ${#errors[@]} -gt 0 ]; then
+  { echo "First boot did not finish. Fix these and restart the box:"; printf ' - %s\n' "${errors[@]}"; } > $ERRF
+  sync; mount -o remount,ro $BOOT 2>/dev/null || true
+  log "left armed: ${#errors[@]} problem(s), see $ERRF"
+  exit 0     # do not block boot: SSH by cable must still come up
+fi
+date -u +%Y-%m-%dT%H:%M:%SZ > $ETC/firstboot.done
+systemctl disable radiohead-firstboot.service >/dev/null 2>&1
+# turn on the read-only system for every later boot
+grep -q 'overlayroot=' $BOOT/cmdline.txt || sed -i 's/$/ overlayroot=tmpfs:recurse=0/' $BOOT/cmdline.txt
+sync; mount -o remount,ro $BOOT 2>/dev/null || true
+log "done; restarting into the read-only system"
+[ "${RADIOHEAD_NO_REBOOT:-0}" = 1 ] || systemctl --no-block reboot
+exit 0

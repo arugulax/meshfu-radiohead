@@ -1,0 +1,16 @@
+[Unit]
+Description=Radio head: one-time first-boot configuration
+DefaultDependencies=no
+After=local-fs.target systemd-remount-fs.service
+Before=NetworkManager.service ssh.service nftables.service network-pre.target sysinit.target
+Wants=network-pre.target
+ConditionPathExists=!/etc/radiohead/firstboot.done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/radiohead-firstboot
+StandardOutput=journal+console
+TimeoutStartSec=300
+
+[Install]
+WantedBy=sysinit.target

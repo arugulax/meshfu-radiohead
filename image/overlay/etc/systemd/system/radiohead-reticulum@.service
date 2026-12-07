@@ -1,0 +1,32 @@
+[Unit]
+Description=Radio head: Reticulum on stick %i (rnsd, LoRa on one side, the MeshFu server on the other)
+Documentation=file:/usr/local/sbin/radiohead
+# Started by `radiohead apply` for each stick assigned to Reticulum; never enabled by itself.
+# Part of the transmit target: going dark stops it, and the dark flag keeps it from starting.
+PartOf=radiohead-tx.target
+Requires=radiohead-loraham@%i.service
+After=radiohead-tx.target radiohead-loraham@%i.service network.target
+ConditionPathExists=!/data/radiohead/dark
+ConditionPathExists=/data/radiohead/reticulum/%i/rns/config
+RequiresMountsFor=/data
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=rhradio
+Group=rhradio
+Environment=PYTHONPATH=/opt/radiohead/loraham/py
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=/data/radiohead/reticulum/%i
+# give the daemon a moment to open the stick and make its sockets
+ExecStartPre=/bin/sh -c 'n=0; while [ ! -S /run/radiohead-loraham-%i/loraconf-rns.sock ] && [ $n -lt 20 ]; do sleep 1; n=$((n+1)); done'
+ExecStart=/opt/radiohead/reticulum/venv/bin/rnsd --config /data/radiohead/reticulum/%i/rns
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+MemoryHigh=256M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/data/radiohead/reticulum/%i
+ProtectHome=yes
+PrivateTmp=yes

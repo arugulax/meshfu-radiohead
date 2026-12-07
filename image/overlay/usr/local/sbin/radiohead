@@ -1,0 +1,500 @@
+#!/usr/bin/python3
+"""Radio head: which stick does what.
+
+  radiohead list [--json]            every radio stick seen or assigned, its role, state and port
+  radiohead assign <serial> <role>   give a stick a role (meshtastic | meshcore | reticulum |
+                                     none). Safe to repeat. Refused while the box is dark.
+  radiohead set <serial> <key> <value>   a MeshCore name or radio value for that stick (see below)
+  radiohead apply                    start what is assigned (run at every start and after "dark off")
+  radiohead roles                    the roles this image can run
+
+Assignments are kept on the data partition (/data/radiohead/radios.json), so they survive restarts
+and a reflash. A stick is known by its USB serial number and may sit in any port.
+
+Each Meshtastic stick gets its own meshtasticd, bound to that stick, with its own settings and
+node database under /data/radiohead/meshtastic/<serial>/. Its network port (4403 upward) is open to
+the MeshFu server only. This tool sets nothing on the node itself: region, names and channels are
+set by MeshFu (or any Meshtastic client) over that port, and a node with no region does not transmit.
+
+Each MeshCore stick gets its own openHop, with its settings,
+identity keys and database under /data/radiohead/meshcore/<serial>/. It serves one companion port
+(5000 upward) to the MeshFu server only; its dashboard answers on this box only. MeshCore has no "unset
+region": a MeshCore stick is on the air as soon as it starts (US preset, an advert every hour).
+Each Reticulum stick gets the LoRaHAM daemon (it owns the stick) and its own rnsd with two
+interfaces: the stick (915.000 MHz, 125 kHz, SF8, 4/5, 14 dBm, RNode on-air format, so RNodes on
+the same numbers hear it) and a TCP server port (4242 upward) for the MeshFu server's Reticulum, open
+to that server only. Transport is on, so traffic passes between the radio and the server.
+
+"The MeshFu server only" means the address given as SERVER_ADDR at first boot. Without one, these
+ports are open to the management addresses (MGMT_ALLOW, by default the private address ranges).
+Identity and state are under /data/radiohead/reticulum/<serial>/.
+
+Values for `set`: repeater_name, companion_name, owner_info, frequency_hz, bandwidth_hz,
+spreading_factor, coding_rate, tx_power_dbm, repeat (true|false), advert_every_hours.
+"""
+import fcntl
+import glob
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+
+DATA = "/data/radiohead"
+REG = DATA + "/radios.json"
+DARK = DATA + "/dark"
+MT_DIR = DATA + "/meshtastic"
+MT_USER = "meshtasticd"
+MC_DIR = DATA + "/meshcore"
+MC_USER = "rhradio"
+MC_PY = "/opt/radiohead/openhop/venv/bin/python"
+MC_HELPER = "/usr/local/lib/radiohead/meshcore_config.py"
+RT_DIR = DATA + "/reticulum"
+RT_IFACE = "/opt/radiohead/loraham/LoRaDaemonInterface.py"
+PORTS = {"meshtastic": range(4403, 4411), "meshcore": range(5000, 5008), "reticulum": range(4242, 4246)}
+MC_KEYS = {"repeater_name": str, "companion_name": str, "owner_info": str, "frequency_hz": int, "bandwidth_hz": int,
+           "spreading_factor": int, "coding_rate": int, "tx_power_dbm": int, "repeat": bool, "advert_every_hours": int}
+STICK_IDS = {("1a86", "5512")}  # CH341 in SPI mode: MeshStick and its relatives
+ROLES = {
+    "meshtastic": "Meshtastic node (meshtasticd, native driver for the stick)",
+    "meshcore": "MeshCore node with one companion port (openHop, native driver for the stick)",
+    "reticulum": "Reticulum: the stick as a LoRa interface, bridged over TCP to the MeshFu server's Reticulum",
+    "none": "nothing runs on the stick; it never transmits",
+}
+NOT_YET = ("kiss",)
+SERIAL_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+
+MT_CONFIG = """# Written by `radiohead assign`; changes here are overwritten.
+# MeshStick 1262: SX1262 behind a CH341 USB bridge. Pin map as shipped by Meshtastic
+# (lora-usb-meshstick-1262.yaml), bound to one stick by its USB serial number.
+Lora:
+  Module: sx1262
+  CS: 0
+  IRQ: 6
+  Reset: 2
+  Busy: 4
+  RXen: 1
+  DIO2_AS_RF_SWITCH: true
+  spidev: ch341
+  DIO3_TCXO_VOLTAGE: true
+  USB_Serialnum: {serial}
+  USB_PID: 0x5512
+  USB_VID: 0x1A86
+  SX126X_MAX_POWER: 22
+Logging:
+  LogLevel: info
+General:
+  MaxNodes: 200
+  MaxMessageQueue: 100
+"""
+
+
+def die(msg, code=1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def run(*cmd):
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def need_root():
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", "-n", os.path.abspath(sys.argv[0])] + sys.argv[1:])
+
+
+def sticks():
+    """serial -> usb path, for every radio stick plugged in now"""
+    out = {}
+    for d in glob.glob("/sys/bus/usb/devices/*"):
+        try:
+            ids = (open(d + "/idVendor").read().strip(), open(d + "/idProduct").read().strip())
+            if ids not in STICK_IDS:
+                continue
+            serial = open(d + "/serial").read().strip()
+        except OSError:
+            continue
+        if serial:
+            out[serial] = os.path.basename(d)
+    return out
+
+
+def load():
+    try:
+        with open(REG) as f:
+            reg = json.load(f)
+        if isinstance(reg, dict):
+            return {s: r for s, r in reg.items() if isinstance(r, dict) and r.get("role") in ROLES}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save(reg):
+    os.makedirs(DATA, exist_ok=True)
+    tmp = REG + ".new"
+    with open(tmp, "w") as f:
+        json.dump(reg, f, indent=1, sort_keys=True)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, REG)
+    fd = os.open(DATA, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def unit(serial, role):
+    return "radiohead-%s@%s.service" % (role, serial)
+
+
+def answering(port):
+    """is something listening on the port? Looked up, not connected to: a node serves one program
+    at a time, and a test connection could push the MeshFu server off it"""
+    out = run("ss", "-Hltn", "sport = :%d" % port).stdout
+    return bool(out.strip())
+
+
+def unit_state(serial, role):
+    a = run("systemctl", "is-active", unit(serial, role)).stdout.strip()
+    if a in ("active", "reloading"):
+        return "running"
+    if a == "failed":
+        return "failed"
+    if a == "activating":
+        # between restarts after a crash, or still starting
+        r = run("systemctl", "show", "-p", "NRestarts", "--value", unit(serial, role)).stdout.strip()
+        return "failed" if r.isdigit() and int(r) > 2 else "running"
+    return "stopped"
+
+
+def rows():
+    reg, seen = load(), sticks()
+    dark = os.path.exists(DARK)
+    out = []
+    for serial in sorted(set(reg) | set(seen)):
+        r = reg.get(serial, {})
+        role = r.get("role", "none")
+        row = {"serial": serial, "role": role, "present": serial in seen, "usb": seen.get(serial),
+               "state": "stopped", "port": None, "answering": False, "note": ""}
+        if role in PORTS:
+            row["port"] = r.get("port")
+            row["state"] = unit_state(serial, role)
+            row["answering"] = row["state"] == "running" and answering(row["port"])
+            if dark:
+                row["note"] = "dark: transmitters are held off"
+            elif not row["present"]:
+                row["note"] = "stick is not plugged in"
+            elif row["state"] == "failed":
+                row["note"] = "service keeps failing"
+            elif row["state"] == "stopped":
+                row["note"] = "service is stopped"
+            elif not row["answering"]:
+                row["note"] = "service is running but not answering on its port"
+        elif serial not in reg:
+            row["note"] = "unassigned"
+        out.append(row)
+    return out
+
+
+def firewall(reg):
+    """open exactly the assigned ports: to the MeshFu server if one was set, else to the management addresses"""
+    ports = sorted(r["port"] for r in reg.values() if r.get("role") in PORTS and r.get("port"))
+    try:
+        server = open("/etc/radiohead/server-addr").read().strip()
+    except OSError:
+        server = ""
+    if not re.match(r"^\d+\.\d+\.\d+\.\d+$", server):
+        server = ""
+    script = "flush set inet radiohead mesh_tcp\nflush set inet radiohead mesh_tcp_mgmt\nflush set inet radiohead server4\n"
+    if server:
+        script += "add element inet radiohead server4 { %s }\n" % server
+    if ports:
+        script += "add element inet radiohead %s { %s }\n" % ("mesh_tcp" if server else "mesh_tcp_mgmt", ", ".join(str(p) for p in ports))
+    p = subprocess.run(["nft", "-f", "-"], input=script, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if p.returncode != 0:
+        print("warning: firewall not updated: " + p.stdout.strip(), file=sys.stderr)
+
+
+RT_CONFIG = """# Written by `radiohead assign`; changes here are overwritten.
+[reticulum]
+  enable_transport = Yes
+  share_instance = No
+  panic_on_interface_error = No
+
+[logging]
+  loglevel = 4
+
+[interfaces]
+  # The stick, through the LoRaHAM daemon. US 915 MHz numbers:
+  # 915 MHz, 125 kHz, SF8, 4/5, 14 dBm, RNode on-air format, so RNodes on the same numbers hear it.
+  [[LoRa stick]]
+    type = LoRaDaemonInterface
+    enabled = Yes
+    band = 915
+    conf_socket = /run/radiohead-loraham-{serial}/loraconf-rns.sock
+    data_socket = /run/radiohead-loraham-{serial}/loraf-rns.sock
+    frequency = 915000000
+    bandwidth = 125000
+    spreadingfactor = 8
+    codingrate = 5
+    txpower = 14
+    syncword = 0x12
+    crc = yes
+    rnode_framing = yes
+    airtime_limit_short = 33.0
+    airtime_limit_long = 10.0
+    state_dir = /data/radiohead/reticulum/{serial}/state
+    rf_log = no
+
+  # The MeshFu server's Reticulum connects here (the firewall admits that server only).
+  [[MeshFu server]]
+    type = TCPServerInterface
+    enabled = Yes
+    listen_ip = 0.0.0.0
+    listen_port = {port}
+"""
+
+
+def prepare_reticulum(serial, port):
+    """returns True when the config changed (the service then needs a restart)"""
+    d = os.path.join(RT_DIR, serial)
+    pw = pwd.getpwnam(MC_USER)
+    changed = False
+    for sub in ("", "rns", "rns/interfaces", "state"):
+        path = os.path.join(d, sub)
+        os.makedirs(path, exist_ok=True)
+        os.chown(path, pw.pw_uid, pw.pw_gid)
+        os.chmod(path, 0o750)
+    os.chown(RT_DIR, pw.pw_uid, pw.pw_gid)
+    os.chmod(RT_DIR, 0o750)
+    wanted = ((os.path.join(d, "rns", "config"), RT_CONFIG.replace("{serial}", serial).replace("{port}", str(port))),
+              (os.path.join(d, "rns", "interfaces", "LoRaDaemonInterface.py"), open(RT_IFACE).read()))
+    for path, text in wanted:
+        try:
+            if open(path).read() == text:
+                continue
+        except OSError:
+            pass
+        with open(path + ".new", "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chown(path + ".new", pw.pw_uid, pw.pw_gid)
+        os.chmod(path + ".new", 0o640)
+        os.replace(path + ".new", path)
+        changed = True
+    return changed
+
+
+def prepare_meshcore(serial, port):
+    """returns True when the config changed (the service then needs a restart)"""
+    d = os.path.join(MC_DIR, serial)
+    pw = pwd.getpwnam(MC_USER)
+    os.makedirs(d, exist_ok=True)
+    for path in (MC_DIR, d):
+        os.chown(path, pw.pw_uid, pw.pw_gid)
+        os.chmod(path, 0o750)
+    p = run("runuser", "-u", MC_USER, "--", MC_PY, MC_HELPER, d, serial, str(port), str(8120 + port - PORTS["meshcore"][0]))
+    if p.returncode != 0:
+        print("warning: MeshCore config for %s not written: %s" % (serial, p.stdout.strip()), file=sys.stderr)
+        return False
+    return p.stdout.strip().endswith("changed")
+
+
+def prepare(serial, port):
+    d = os.path.join(MT_DIR, serial)
+    pw = pwd.getpwnam(MT_USER)
+    os.makedirs(os.path.join(d, "fs"), exist_ok=True)
+    for path in (MT_DIR, d, os.path.join(d, "fs")):
+        os.chown(path, pw.pw_uid, pw.pw_gid)
+        os.chmod(path, 0o750)
+    for name, text in (("config.yaml", MT_CONFIG.replace("{serial}", serial)), ("env", "PORT=%d\n" % port)):
+        path = os.path.join(d, name)
+        try:
+            if open(path).read() == text:
+                continue
+        except OSError:
+            pass
+        with open(path + ".new", "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(path + ".new", 0o644)
+        os.replace(path + ".new", path)
+
+
+def apply(reg, restart=()):
+    """make the running services match the assignments"""
+    firewall(reg)
+    dark = os.path.exists(DARK)
+    wanted = {unit(s, r["role"]) for s, r in reg.items() if r.get("role") in PORTS}
+    wanted |= {unit(s, "loraham") for s, r in reg.items() if r.get("role") == "reticulum"}
+    # first stop whatever should not hold a stick, so two programs never open one stick
+    listed = run("systemctl", "list-units", "--all", "--plain", "--no-legend",
+                 "radiohead-meshtastic@*.service", "radiohead-meshcore@*.service",
+                 "radiohead-reticulum@*.service", "radiohead-loraham@*.service").stdout
+    for line in listed.splitlines():
+        name = (line.split() or [""])[0]
+        if name.startswith("radiohead-") and (name not in wanted or dark):
+            run("systemctl", "stop", name)
+            run("systemctl", "reset-failed", name)
+    if dark:
+        return
+    run("systemctl", "start", "--no-block", "radiohead-tx.target")
+    for serial in sorted(reg):
+        role = reg[serial].get("role")
+        if role not in PORTS:
+            continue
+        again = serial in restart
+        if role == "meshtastic":
+            prepare(serial, reg[serial]["port"])
+        elif role == "meshcore":
+            again = prepare_meshcore(serial, reg[serial]["port"]) or again
+        else:
+            again = prepare_reticulum(serial, reg[serial]["port"]) or again
+        run("systemctl", "reset-failed", unit(serial, role))
+        run("systemctl", "restart" if again else "start", "--no-block", unit(serial, role))
+
+
+def cmd_list(args):
+    data = rows()
+    if "--json" in args:
+        print(json.dumps(data, indent=1))
+        return 0
+    if not data:
+        print("no radio sticks seen and none assigned")
+        return 0
+    print("%-14s %-11s %-8s %-5s %s" % ("SERIAL", "ROLE", "STATE", "PORT", "NOTE"))
+    for r in data:
+        print("%-14s %-11s %-8s %-5s %s" % (r["serial"], r["role"], r["state"], r["port"] or "-", r["note"]))
+    return 0
+
+
+def cmd_assign(args):
+    if len(args) != 2:
+        die("usage: radiohead assign <serial> <role>", 2)
+    serial, role = args
+    if not SERIAL_RE.match(serial):
+        die("'%s' is not a stick serial number" % serial, 2)
+    if role in NOT_YET:
+        die("the %s role is not in this image yet; nothing changed" % role, 4)
+    if role not in ROLES:
+        die("unknown role '%s' (roles: %s); nothing changed" % (role, ", ".join(sorted(ROLES))), 2)
+    need_root()
+    if os.path.exists(DARK):
+        die("refused: the box is dark (radiohead-dark off first); nothing changed", 3)
+    os.makedirs(DATA, exist_ok=True)
+    with open(DATA + "/.radios.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        reg = load()
+        old = reg.get(serial, {})
+        if serial not in reg and serial not in sticks():
+            die("no stick with serial %s is plugged in or known; nothing changed" % serial, 5)
+        if role == "none":
+            new = {"role": "none"}
+        else:
+            port = old.get("port") if old.get("role") == role else None
+            if not port:
+                used = {r.get("port") for s, r in reg.items() if s != serial}
+                free = [p for p in PORTS[role] if p not in used]
+                if not free:
+                    die("no free port left for another %s stick; nothing changed" % role, 6)
+                port = free[0]
+            new = {"role": role, "port": port}
+        changed = new != old
+        if changed:
+            reg[serial] = new
+            save(reg)
+        apply(reg)
+    if role == "none":
+        print("%s: no role%s" % (serial, "" if changed else " (unchanged)"))
+    else:
+        print("%s: %s on port %d%s" % (serial, role, new["port"], "" if changed else " (unchanged)"))
+    return 0
+
+
+def cmd_set(args):
+    if len(args) != 3:
+        die("usage: radiohead set <serial> <key> <value>", 2)
+    serial, key, value = args
+    if not SERIAL_RE.match(serial):
+        die("'%s' is not a stick serial number" % serial, 2)
+    if key not in MC_KEYS:
+        die("unknown setting '%s' (settings: %s); nothing changed" % (key, ", ".join(sorted(MC_KEYS))), 2)
+    kind = MC_KEYS[key]
+    try:
+        if kind is bool:
+            if value.lower() not in ("true", "false", "on", "off", "yes", "no"):
+                raise ValueError
+            value = value.lower() in ("true", "on", "yes")
+        elif kind is int:
+            value = int(value)
+        elif len(value) > 60 or any(ord(c) < 32 for c in value):
+            raise ValueError
+    except ValueError:
+        die("'%s' is not a valid value for %s; nothing changed" % (args[2], key), 2)
+    if key == "frequency_hz" and not 902000000 <= value <= 928000000:
+        die("refused: %d Hz is outside the US 902-928 MHz band; nothing changed" % value, 7)
+    if key == "tx_power_dbm" and not 0 <= value <= 22:
+        die("refused: transmit power must be 0 to 22 dBm; nothing changed", 7)
+    need_root()
+    if os.path.exists(DARK):
+        die("refused: the box is dark (radiohead-dark off first); nothing changed", 3)
+    with open(DATA + "/.radios.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        reg = load()
+        if reg.get(serial, {}).get("role") != "meshcore":
+            die("stick %s is not assigned to meshcore; nothing changed" % serial, 5)
+        d = os.path.join(MC_DIR, serial)
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, "settings.json")
+        try:
+            cur = json.load(open(path))
+        except (OSError, ValueError):
+            cur = {}
+        if cur.get(key) == value:
+            print("%s: %s unchanged" % (serial, key))
+            return 0
+        cur[key] = value
+        with open(path + ".new", "w") as f:
+            json.dump(cur, f, indent=1, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(path + ".new", 0o644)
+        os.replace(path + ".new", path)
+        apply(reg)
+    print("%s: %s set; the MeshCore node restarts with it" % (serial, key))
+    return 0
+
+
+def cmd_apply(args):
+    need_root()
+    os.makedirs(DATA, exist_ok=True)
+    with open(DATA + "/.radios.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        apply(load())
+    return 0
+
+
+def cmd_roles(args):
+    for name in sorted(ROLES):
+        print("%-11s %s" % (name, ROLES[name]))
+    for name in NOT_YET:
+        print("%-11s not in this image yet" % name)
+    return 0
+
+
+def main():
+    cmds = {"list": cmd_list, "assign": cmd_assign, "set": cmd_set, "apply": cmd_apply, "roles": cmd_roles}
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
+        die("usage: radiohead list [--json] | assign <serial> <role> | set <serial> <key> <value> | apply | roles", 2)
+    sys.exit(cmds[sys.argv[1]](sys.argv[2:]))
+
+
+if __name__ == "__main__":
+    main()

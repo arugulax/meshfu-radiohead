@@ -1,0 +1,3 @@
+# Ports of enabled radio roles; rewritten by the radiohead tool when roles change.
+set radio_tcp { type inet_service; flags interval; }
+set radio_udp { type inet_service; flags interval; }

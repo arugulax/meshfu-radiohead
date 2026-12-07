@@ -1,0 +1,15 @@
+# Ethernet, fallback: nothing on the cable answered DHCP, so take a link-local address (169.254.x.x).
+# A laptop or server on a direct cable does the same, and finds this box as radiohead.local.
+# Tried when wired-dhcp gives up; DHCP is tried first again whenever the cable is replugged.
+[connection]
+id=wired-direct
+type=ethernet
+autoconnect=true
+autoconnect-priority=10
+
+[ipv4]
+method=link-local
+never-default=true
+
+[ipv6]
+method=disabled

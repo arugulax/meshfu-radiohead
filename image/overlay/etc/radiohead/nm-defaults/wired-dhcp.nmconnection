@@ -1,0 +1,15 @@
+# Ethernet, first choice: take an address from whatever is on the cable (a router or a server).
+[connection]
+id=wired-dhcp
+type=ethernet
+autoconnect=true
+autoconnect-priority=20
+autoconnect-retries=1
+
+[ipv4]
+method=auto
+dhcp-timeout=20
+may-fail=false
+
+[ipv6]
+method=disabled

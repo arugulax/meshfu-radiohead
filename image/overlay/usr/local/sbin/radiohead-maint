@@ -1,0 +1,11 @@
+#!/bin/bash
+# Switch the read-only system off (to make lasting changes) or back on. Takes effect after a restart.
+#   radiohead-maint status | off | on
+B=/boot/firmware/cmdline.txt
+case "${1:-status}" in
+  status) if grep -q 'overlayroot=tmpfs' /proc/cmdline; then echo "read-only system: ON (changes are lost at restart)"; else echo "read-only system: OFF (changes are kept)"; fi
+          grep -q 'overlayroot=tmpfs' $B && echo "next boot: ON" || echo "next boot: OFF";;
+  off) mount -o remount,rw /boot/firmware && sed -i 's/ overlayroot=[^ ]*//' $B && sync && mount -o remount,ro /boot/firmware && echo "read-only system will be OFF after a restart";;
+  on)  mount -o remount,rw /boot/firmware && { grep -q 'overlayroot=' $B || sed -i 's/$/ overlayroot=tmpfs:recurse=0/' $B; } && sync && mount -o remount,ro /boot/firmware && echo "read-only system will be ON after a restart";;
+  *) echo "usage: radiohead-maint status|off|on" >&2; exit 2;;
+esac

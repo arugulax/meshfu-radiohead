@@ -1,0 +1,13 @@
+[Unit]
+Description=Radio head: apply the saved dark state, start the receivers that were switched on
+After=local-fs.target nftables.service NetworkManager.service
+RequiresMountsFor=/data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/radiohead-dark boot
+ExecStart=/usr/local/sbin/radiohead-adsb boot
+ExecStart=-/usr/local/sbin/radiohead apply
+
+[Install]
+WantedBy=multi-user.target

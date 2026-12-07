@@ -1,0 +1,25 @@
+[Unit]
+Description=Radio head: Meshtastic node on stick %i
+Documentation=file:/usr/local/sbin/radiohead
+# Started by `radiohead apply` for each stick assigned to Meshtastic; never enabled by itself.
+# Part of the transmit target: going dark stops it, and the dark flag keeps it from starting.
+PartOf=radiohead-tx.target
+After=radiohead-tx.target network.target
+ConditionPathExists=!/data/radiohead/dark
+ConditionPathExists=/data/radiohead/meshtastic/%i/config.yaml
+RequiresMountsFor=/data
+# a stick that is unplugged, or a program that dies, is retried for ever, slowly
+StartLimitIntervalSec=0
+
+[Service]
+User=meshtasticd
+Group=meshtasticd
+EnvironmentFile=/data/radiohead/meshtastic/%i/env
+ExecStart=/usr/bin/meshtasticd --config=/data/radiohead/meshtastic/%i/config.yaml --fsdir=/data/radiohead/meshtastic/%i/fs -p ${PORT}
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/data/radiohead/meshtastic/%i
+ProtectHome=yes
+PrivateTmp=yes

@@ -1,0 +1,93 @@
+#!/bin/bash
+# Go dark: silence everything on this box that transmits.
+#
+#   radiohead-dark on            stop every mesh radio and any other transmitter. Wi-Fi stays up.
+#   radiohead-dark on --wifi     the same, and Wi-Fi off too. Only accepted over the Ethernet cable.
+#   radiohead-dark off           back to normal, Wi-Fi included if this command turned it off.
+#   radiohead-dark status        one line: normal | dark | dark+wifi
+#
+# The state is kept on the data partition and applied again at every start, so a restart or a power
+# cut never brings a transmitter back by itself. Receive-only functions (ADS-B) are not touched.
+#
+# How transmitters are silenced: every service that can transmit belongs to radiohead-tx.target.
+# Dark stops that target and a flag file keeps it from starting. A radio program that is not running
+# cannot key its radio.
+set -u
+D=/data/radiohead
+FLAG=$D/dark            # present = transmitters must stay off
+WFLAG=$D/dark-wifi      # present = this command turned Wi-Fi off
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+need_root() { [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"; }
+
+state() { if [ -e $FLAG ]; then [ -e $WFLAG ] && echo "dark+wifi" || echo "dark"; else echo "normal"; fi; }
+
+tx_stop() {
+  systemctl stop radiohead-tx.target 'radiohead-meshtastic@*.service' 'radiohead-meshcore@*.service' 'radiohead-reticulum@*.service' 'radiohead-loraham@*.service' 2>/dev/null
+  # anything that is part of the target stops with it; make sure, and say so if something survived
+  local left
+  # services only: the target also depends on mounts (the data partition), which must never be stopped
+  left=$(systemctl list-dependencies --plain --no-legend radiohead-tx.target 2>/dev/null | awk 'NR>1 && $1 ~ /^radiohead-.*\.service$/{print $1}' | while read -r u; do systemctl is-active --quiet -- "$u" && echo "$u"; done)
+  if [ -n "$left" ]; then systemctl kill --signal=KILL -- $left 2>/dev/null; systemctl stop -- $left 2>/dev/null; fi
+  # the per-stick radio programs: none may be left running
+  if pgrep -x meshtasticd >/dev/null 2>&1; then sleep 2; pkill -KILL -x meshtasticd 2>/dev/null; fi
+  # everything the radio account runs is a radio program (MeshCore, the LoRaHAM daemon, Reticulum)
+  if pgrep -u rhradio >/dev/null 2>&1; then sleep 2; pkill -KILL -u rhradio 2>/dev/null; fi
+}
+
+wired_ok() {
+  # true when a wired interface is up with an address, and (if we were called through SSH) the
+  # session itself arrived on a wired interface
+  local dev addr=""
+  for dev in $(nmcli -t -f DEVICE,TYPE,STATE device 2>/dev/null | awk -F: '$2=="ethernet" && $3 ~ /^connected/{print $1}'); do
+    addr="$addr $(ip -4 -o addr show dev "$dev" 2>/dev/null | awk '{sub(/\/.*/,"",$4); print $4}')"
+  done
+  [ -n "${addr// /}" ] || return 1
+  if [ -n "${SSH_CONNECTION:-}" ]; then
+    local mine; mine=$(echo "$SSH_CONNECTION" | awk '{print $3}')
+    case " $addr " in *" $mine "*) return 0;; *) return 1;; esac
+  fi
+  return 0
+}
+
+case "${1:-status}" in
+  on)
+    need_root "$@"
+    wifi=0; [ "${2:-}" = "--wifi" ] && wifi=1
+    [ -z "${2:-}" ] || [ $wifi = 1 ] || { echo "usage: radiohead-dark on [--wifi]" >&2; exit 2; }
+    if [ $wifi = 1 ] && ! wired_ok; then
+      echo "refused: Wi-Fi is only turned off when this box is being reached over the Ethernet cable" >&2
+      echo "(transmitters were NOT changed; send 'radiohead-dark on' to silence the radios and keep Wi-Fi)" >&2
+      exit 3
+    fi
+    mkdir -p $D && touch $FLAG && sync $D 2>/dev/null
+    tx_stop
+    if [ $wifi = 1 ]; then touch $WFLAG; sync $D 2>/dev/null; nmcli radio wifi off >/dev/null 2>&1; rfkill block wifi 2>/dev/null; fi
+    state ;;
+  off)
+    need_root "$@"
+    if [ -e $WFLAG ]; then rfkill unblock wifi 2>/dev/null; nmcli radio wifi on >/dev/null 2>&1; rm -f $WFLAG; fi
+    rm -f $FLAG; sync $D 2>/dev/null
+    systemctl start --no-block radiohead-tx.target 2>/dev/null
+    /usr/local/sbin/radiohead apply >/dev/null 2>&1    # start what is assigned to the sticks
+    state ;;
+  boot)
+    # at every start: put the box back in the state it was told to be in
+    if [ -e $FLAG ]; then
+      tx_stop
+      if [ -e $WFLAG ]; then
+        # Wi-Fi stays off only while the cable can still carry "off"; otherwise nobody could undo it
+        if ip -o link show 2>/dev/null | awk -F': ' '$2 ~ /^(eth|en)/{print $2}' | while read -r d; do [ "$(cat /sys/class/net/$d/carrier 2>/dev/null)" = 1 ] && echo up; done | grep -q up; then
+          rfkill block wifi 2>/dev/null; nmcli radio wifi off >/dev/null 2>&1
+        else
+          echo "radiohead-dark: no Ethernet link at start, so Wi-Fi is left on (transmitters stay off)"
+          nmcli radio wifi on >/dev/null 2>&1
+        fi
+      fi
+    fi
+    # Wi-Fi is on unless this command turned it off: a stock system starts with the Wi-Fi switch off,
+    # and nothing else on this box would ever turn it on
+    [ -e $WFLAG ] || { rfkill unblock wifi 2>/dev/null; nmcli radio wifi on >/dev/null 2>&1; }
+    exit 0 ;;
+  status) state ;;
+  *) echo "usage: radiohead-dark on [--wifi] | off | status" >&2; exit 2 ;;
+esac

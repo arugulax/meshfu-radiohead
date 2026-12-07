@@ -1,0 +1,27 @@
+[Unit]
+Description=Radio head: LoRaHAM daemon owning stick %i (radio for Reticulum)
+Documentation=file:/usr/local/sbin/radiohead
+# Started with radiohead-reticulum@%i; never enabled by itself. LoRaHAM daemon 1.7.3 owns the
+# stick's SX1262 over USB and offers it on sockets in /run/radiohead-loraham-%i.
+PartOf=radiohead-tx.target radiohead-reticulum@%i.service
+After=radiohead-tx.target
+ConditionPathExists=!/data/radiohead/dark
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=rhradio
+Group=rhradio
+RuntimeDirectory=radiohead-loraham-%i
+WorkingDirectory=/run/radiohead-loraham-%i
+Environment=LORAHAM_SOCKET_DIR=/run/radiohead-loraham-%i
+Environment=LORAHAM_RUNTIME_DIR=/run/radiohead-loraham-%i
+ExecStart=/opt/radiohead/loraham/bin/loraham_daemon --radio 915 --hw meshstick-1262 --id rns --tx-mode managed --usb-serial %i
+Restart=always
+RestartSec=10
+TimeoutStopSec=10
+MemoryHigh=128M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

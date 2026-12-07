@@ -1,0 +1,31 @@
+# RadioHead first-boot settings. Copy to radiohead.conf on this (boot) partition before the first start.
+# Lines are KEY=VALUE, no quotes, no spaces around "=". Unknown keys stop first boot with a message in
+# radiohead-firstboot-error.txt. Every setting is optional.
+#
+# REQUIRED to log in: put your SSH public key(s), one per line, in a file named authorized_keys beside
+# this one. There is no password login and no default account password.
+
+# Wi-Fi network to join, and its key. Without both, the box uses Ethernet only.
+# The key is erased from this file after first boot. Change it later with: radiohead-wifi-key set <name>
+#WIFI_SSID=
+WIFI_PSK=
+
+# The MeshFu server that uses this box's radios. When given, the radio ports are open to that
+# address only; when not, to the management addresses below.
+#SERVER_ADDR=192.168.1.20
+
+# Who may reach SSH (and the radio ports when no SERVER_ADDR is given): addresses or networks,
+# space or comma separated. Default: the private address ranges
+# 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 (never the public internet).
+#MGMT_ALLOW=192.168.1.0/24
+
+# A time server on your network (the box has no clock battery and never uses internet time).
+#NTP_SERVER=192.168.1.20
+
+#HOSTNAME=radiohead
+#TIMEZONE=Etc/UTC
+#WIFI_COUNTRY=US
+
+# Optional console (keyboard and screen) login for the admin user; a crypt hash, never a plain password.
+# SSH never accepts passwords either way. Erased from this file after first boot.
+#ADMIN_PASSWORD_HASH=

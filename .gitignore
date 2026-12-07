@@ -1,0 +1,5 @@
+upstream/
+cache
+build
+*.img
+*.img.xz

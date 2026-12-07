@@ -1,0 +1,11 @@
+[Unit]
+Description=Radio head: everything that can transmit
+Documentation=file:/usr/local/sbin/radiohead-dark
+# Every service that can key a radio is WantedBy and PartOf this target, so stopping the target
+# silences the box. While the dark flag exists the target cannot start, at boot or by hand.
+ConditionPathExists=!/data/radiohead/dark
+After=local-fs.target radiohead-roles.service
+RequiresMountsFor=/data
+
+[Install]
+WantedBy=multi-user.target

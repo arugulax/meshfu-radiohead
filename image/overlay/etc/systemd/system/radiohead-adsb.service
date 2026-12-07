@@ -1,0 +1,30 @@
+[Unit]
+Description=Radio head: ADS-B aircraft receiver (readsb on an RTL-SDR dongle)
+Documentation=file:/etc/radiohead/modules/adsb.md
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+# Settings (all optional) live on the data partition so they survive the read-only system.
+Environment=ADSB_GAIN=auto ADSB_DEVICE=0 ADSB_EXTRA=
+EnvironmentFile=-/data/radiohead/adsb.env
+ExecStart=/usr/bin/readsb --device-type rtlsdr --device ${ADSB_DEVICE} --gain ${ADSB_GAIN} \
+  --net --net-bo-port 30005 --net-sbs-port 30003 --net-ri-port 0 --net-ro-port 0 --net-bi-port 0 \
+  --write-json /run/radiohead-adsb --write-json-every 5 --quiet $ADSB_EXTRA
+RuntimeDirectory=radiohead-adsb
+DynamicUser=yes
+SupplementaryGroups=plugdev
+# No dongle plugged in makes the decoder exit; keep trying quietly, and never give up.
+Restart=always
+RestartSec=20
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,78 @@
+#!/bin/bash
+# The Wi-Fi network this box joins and its key.
+#
+#   radiohead-wifi-key set [name] read a new key from standard input, save it, reconnect
+#                                (name = the Wi-Fi network; needed the first time unless given at first boot)
+#   radiohead-wifi-key forget    remove the saved key (the box then has Ethernet only)
+#   radiohead-wifi-key status    say whether a key is saved and whether Wi-Fi is connected
+#
+# The key is never printed and never taken from the command line (it would show in process lists).
+# It is kept on the data partition, readable by root only, so a change lasts across restarts.
+set -u
+DIR=/data/radiohead/nm
+F=$DIR/wifi.nmconnection
+. /etc/radiohead/build.env 2>/dev/null
+need_root() { [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"; }
+
+case "${1:-status}" in
+  set)
+    need_root "$@"
+    IFS= read -r key || true
+    key=${key%$'\r'}
+    if [ ${#key} -lt 8 ] || [ ${#key} -gt 63 ]; then echo "the key must be 8 to 63 characters; nothing changed" >&2; exit 2; fi
+    case "$key" in *[![:print:]]*) echo "the key has characters that cannot be typed; nothing changed" >&2; exit 2;; esac
+    ssid=${2:-}
+    [ -n "$ssid" ] || ssid=$(sed -n 's/^ssid=//p' "$F" 2>/dev/null | head -1)
+    [ -n "$ssid" ] || ssid=${DEFAULT_WIFI_SSID:-}
+    [ -n "$ssid" ] || { echo "no Wi-Fi network name: radiohead-wifi-key set <name>; nothing changed" >&2; exit 2; }
+    install -d -m 700 "$DIR"
+    umask 077
+    tmp=$(mktemp "$DIR/.wifi.XXXXXX")
+    cat > "$tmp" <<EOF
+[connection]
+id=wifi
+type=wifi
+autoconnect=true
+autoconnect-priority=10
+autoconnect-retries=0
+
+[wifi]
+mode=infrastructure
+ssid=$ssid
+
+[wifi-security]
+key-mgmt=wpa-psk
+psk=$key
+
+[ipv4]
+method=auto
+
+[ipv6]
+method=disabled
+EOF
+    unset key
+    chmod 600 "$tmp"; sync "$tmp" 2>/dev/null
+    mv "$tmp" "$F"; sync "$DIR" 2>/dev/null
+    if systemctl is-active --quiet NetworkManager 2>/dev/null; then
+      nmcli connection reload >/dev/null 2>&1
+      # do not drop the link we may be talking over: only bring Wi-Fi up if it is not carrying this session
+      nmcli --wait 30 connection up wifi >/dev/null 2>&1 && echo "key saved; Wi-Fi connected to '$ssid'" || echo "key saved; Wi-Fi did not connect to '$ssid' yet (it keeps trying)"
+    else
+      echo "key saved for '$ssid'"
+    fi
+    ;;
+  forget)
+    need_root "$@"
+    nmcli connection down wifi >/dev/null 2>&1
+    rm -f "$F"; sync "$DIR" 2>/dev/null
+    nmcli connection reload >/dev/null 2>&1
+    echo "Wi-Fi key removed; this box now has Ethernet only"
+    ;;
+  status)
+    # always exits 0: "no key yet" is a normal answer
+    if [ "$(id -u)" = 0 ] && [ -s "$F" ] || sudo -n test -s "$F" 2>/dev/null; then echo "key: saved"; else echo "key: no key saved"; fi
+    nmcli -t -f DEVICE,TYPE,STATE,CONNECTION device 2>/dev/null | awk -F: '$2=="wifi"{print "wifi: "$3" "$4}'
+    exit 0
+    ;;
+  *) echo "usage: radiohead-wifi-key set|forget|status" >&2; exit 2;;
+esac

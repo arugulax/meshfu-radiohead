@@ -1,0 +1,31 @@
+#!/bin/bash
+# Turn the ADS-B receiver on or off. Receive-only: nothing here transmits.
+#   radiohead-adsb on | off | status
+# "on" and "off" last across restarts: they are recorded on the data partition and applied at boot.
+P=/etc/radiohead/nft-ports.nft; FLAG=/data/radiohead/adsb.enabled
+ports() {  # $1 = "30003, 30005" or ""
+  local el=""
+  [ -n "$1" ] && el="elements = { $1 }"
+  {
+    echo "# Ports of enabled radio roles; rewritten by the radiohead tools when roles change."
+    echo "set radio_tcp { type inet_service; flags interval; $el }"
+    echo "set radio_udp { type inet_service; flags interval; }"
+  } > $P.new
+  mv $P.new $P; nft -f /etc/nftables.conf
+  [ "${RH_BOOT:-0}" = 1 ] || /usr/local/sbin/radiohead apply >/dev/null 2>&1   # that reload emptied the mesh port sets
+}
+case "${1:-status}" in
+  on)  [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+       mkdir -p /data/radiohead && touch $FLAG && ports "30003, 30005" && systemctl start radiohead-adsb.service
+       echo "ADS-B receiver on. Feeds: Beast on port 30005, SBS/BaseStation on port 30003.";;
+  off) [ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+       rm -f $FLAG; systemctl stop radiohead-adsb.service; ports ""; echo "ADS-B receiver off.";;
+  boot) RH_BOOT=1; [ -e $FLAG ] && { ports "30003, 30005"; systemctl start --no-block radiohead-adsb.service; }; exit 0;;
+  status)
+       [ -e $FLAG ] && echo "setting: on" || echo "setting: off"
+       echo "service: $(systemctl is-active radiohead-adsb.service 2>/dev/null)"
+       lsusb 2>/dev/null | grep -i -E "RTL28|0bda:283[28]" | sed 's/^/dongle:  /' || true
+       lsusb 2>/dev/null | grep -qi -E "RTL28|0bda:283[28]" || echo "dongle:  none seen"
+       if [ -r /run/radiohead-adsb/aircraft.json ]; then python3 -c "import json;d=json.load(open('/run/radiohead-adsb/aircraft.json'));a=d.get('aircraft',[]);print('aircraft: %d heard, %d with position'%(len(a),sum(1 for x in a if 'lat' in x)))"; fi;;
+  *) echo "usage: radiohead-adsb on|off|status" >&2; exit 2;;
+esac

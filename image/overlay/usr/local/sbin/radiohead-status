@@ -1,0 +1,11 @@
+#!/bin/bash
+# One-screen health summary. Read-only.
+echo "host:        $(hostname)   image: $(cat /etc/radiohead/image-version 2>/dev/null)"
+echo "uptime:      $(uptime -p)"
+radiohead-maint status | sed 's/^/system:      /' | head -1
+t=$(vcgencmd get_throttled 2>/dev/null | cut -d= -f2); echo "power flags: ${t:-unknown} (0x0 = no under-voltage or throttling since boot)"
+echo "temperature: $(vcgencmd measure_temp 2>/dev/null | cut -d= -f2)"
+echo "watchdog:    $(systemctl show -p RuntimeWatchdogUSec --value 2>/dev/null)"
+echo "data:        $(df -h /data 2>/dev/null | awk 'NR==2{print $4" free of "$2}')"
+echo "network:"; nmcli -t -f DEVICE,STATE,CONNECTION device 2>/dev/null | grep -v '^lo:' | sed 's/^/  /'
+echo "failed units: $(systemctl --failed --no-legend 2>/dev/null | wc -l)"

@@ -1,0 +1,14 @@
+#!/bin/bash
+# Print this box's permanent hardware addresses, one per line: wifi=<mac> and ethernet=<mac>.
+# For a network that ties a Wi-Fi key or a fixed address to them. Read-only, needs no root.
+perm() {  # the factory address, even if something changed the one in use
+  local a; a=$(cat "/sys/class/net/$1/perm_address" 2>/dev/null)
+  case "$a" in ""|00:00:00:00:00:00) a=$(cat "/sys/class/net/$1/address" 2>/dev/null);; esac
+  echo "$a"
+}
+for d in /sys/class/net/*; do
+  n=$(basename "$d")
+  [ -e "$d/device" ] || continue          # skip loopback and other software interfaces
+  if [ -d "$d/wireless" ] || [ -e "$d/phy80211" ]; then echo "wifi=$(perm "$n")"; else echo "ethernet=$(perm "$n")"; fi
+done | sort -u
+exit 0

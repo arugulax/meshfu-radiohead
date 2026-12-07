@@ -1,0 +1,26 @@
+[Unit]
+Description=Radio head: MeshCore node on stick %i (openHop)
+Documentation=file:/usr/local/sbin/radiohead
+# Started by `radiohead apply` for each stick assigned to MeshCore; never enabled by itself.
+# Part of the transmit target: going dark stops it, and the dark flag keeps it from starting.
+PartOf=radiohead-tx.target
+After=radiohead-tx.target network.target
+ConditionPathExists=!/data/radiohead/dark
+ConditionPathExists=/data/radiohead/meshcore/%i/config/config.yaml
+RequiresMountsFor=/data
+StartLimitIntervalSec=0
+
+[Service]
+User=rhradio
+Group=rhradio
+WorkingDirectory=/data/radiohead/meshcore/%i/data
+ExecStart=/opt/radiohead/openhop/venv/bin/python -m repeater.main --config /data/radiohead/meshcore/%i/config/config.yaml
+Restart=always
+RestartSec=10
+TimeoutStopSec=10
+MemoryHigh=512M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/data/radiohead/meshcore/%i
+ProtectHome=yes
+PrivateTmp=yes
