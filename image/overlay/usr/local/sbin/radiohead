@@ -4,7 +4,8 @@
   radiohead list [--json]            every radio stick seen or assigned, its role, state and port
   radiohead assign <serial> <role>   give a stick a role (meshtastic | meshcore | reticulum |
                                      none). Safe to repeat. Refused while the box is dark.
-  radiohead set <serial> <key> <value>   a MeshCore name or radio value for that stick (see below)
+  radiohead set <serial> <key> <value>   a MeshCore name or radio value, or a Reticulum stick's
+                                     gateway on|off, for that stick (see below)
   radiohead apply                    start what is assigned (run at every start and after "dark off")
   radiohead roles                    the roles this image can run
 
@@ -24,6 +25,8 @@ Each Reticulum stick gets the LoRaHAM daemon (it owns the stick) and its own rns
 interfaces: the stick (915.000 MHz, 125 kHz, SF8, 4/5, 14 dBm, RNode on-air format, so RNodes on
 the same numbers hear it) and a TCP server port (4242 upward) for the MeshFu server's Reticulum, open
 to that server only. Transport is on, so traffic passes between the radio and the server.
+`radiohead set <serial> gateway on` (off by default) puts both interfaces in Reticulum's gateway mode:
+a node on either side that asks for the way to something beyond this box gets it looked up for it.
 
 "The MeshFu server only" means the address given as SERVER_ADDR at first boot. Without one, these
 ports are open to the management addresses (MGMT_ALLOW, by default the private address ranges).
@@ -53,6 +56,7 @@ MC_HELPER = "/usr/local/lib/radiohead/meshcore_config.py"
 RT_DIR = DATA + "/reticulum"
 RT_IFACE = "/opt/radiohead/loraham/LoRaDaemonInterface.py"
 PORTS = {"meshtastic": range(4403, 4411), "meshcore": range(5000, 5008), "reticulum": range(4242, 4246)}
+RT_KEYS = {"gateway": bool}           # Reticulum sticks: see RT_GATEWAY (off unless set)
 MC_KEYS = {"repeater_name": str, "companion_name": str, "owner_info": str, "frequency_hz": int, "bandwidth_hz": int,
            "spreading_factor": int, "coding_rate": int, "tx_power_dbm": int, "repeat": bool, "advert_every_hours": int}
 STICK_IDS = {("1a86", "5512")}  # CH341 in SPI mode: MeshStick and its relatives
@@ -219,6 +223,13 @@ def firewall(reg):
         print("warning: firewall not updated: " + p.stdout.strip(), file=sys.stderr)
 
 
+# `radiohead set <serial> gateway on`: both interfaces in Reticulum's gateway mode, so a node on either side that
+# asks for the way to something beyond this box (a propagation node, a server behind the MeshFu link) gets it
+# looked up for it. Off by default: only ways already known are answered.
+RT_GATEWAY = """    # gateway (radiohead set <serial> gateway on): ways to destinations beyond this box are looked up for others
+    mode = gateway
+"""
+
 RT_CONFIG = """# Written by `radiohead assign`; changes here are overwritten.
 [reticulum]
   enable_transport = Yes
@@ -234,10 +245,7 @@ RT_CONFIG = """# Written by `radiohead assign`; changes here are overwritten.
   [[LoRa stick]]
     type = LoRaDaemonInterface
     enabled = Yes
-    # gateway: a radio node asking for the way to something beyond this box (a propagation node or a server
-    # behind the MeshFu link) gets it found for it; in the default mode only ways already known are answered.
-    mode = gateway
-    band = 915
+{gateway}    band = 915
     conf_socket = /run/radiohead-loraham-{serial}/loraconf-rns.sock
     data_socket = /run/radiohead-loraham-{serial}/loraf-rns.sock
     frequency = 915000000
@@ -257,7 +265,7 @@ RT_CONFIG = """# Written by `radiohead assign`; changes here are overwritten.
   [[MeshFu server]]
     type = TCPServerInterface
     enabled = Yes
-    listen_ip = 0.0.0.0
+{gateway}    listen_ip = 0.0.0.0
     listen_port = {port}
 """
 
@@ -274,7 +282,12 @@ def prepare_reticulum(serial, port):
         os.chmod(path, 0o750)
     os.chown(RT_DIR, pw.pw_uid, pw.pw_gid)
     os.chmod(RT_DIR, 0o750)
-    wanted = ((os.path.join(d, "rns", "config"), RT_CONFIG.replace("{serial}", serial).replace("{port}", str(port))),
+    try:
+        gateway = bool(json.load(open(os.path.join(d, "settings.json"))).get("gateway"))
+    except (OSError, ValueError, AttributeError):
+        gateway = False
+    text = RT_CONFIG.replace("{serial}", serial).replace("{port}", str(port)).replace("{gateway}", RT_GATEWAY if gateway else "")
+    wanted = ((os.path.join(d, "rns", "config"), text),
               (os.path.join(d, "rns", "interfaces", "LoRaDaemonInterface.py"), open(RT_IFACE).read()))
     for path, text in wanted:
         try:
@@ -426,9 +439,10 @@ def cmd_set(args):
     serial, key, value = args
     if not SERIAL_RE.match(serial):
         die("'%s' is not a stick serial number" % serial, 2)
-    if key not in MC_KEYS:
-        die("unknown setting '%s' (settings: %s); nothing changed" % (key, ", ".join(sorted(MC_KEYS))), 2)
-    kind = MC_KEYS[key]
+    if key not in MC_KEYS and key not in RT_KEYS:
+        die("unknown setting '%s' (settings: %s); nothing changed" % (key, ", ".join(sorted(set(MC_KEYS) | set(RT_KEYS)))), 2)
+    role_needed = "reticulum" if key in RT_KEYS else "meshcore"
+    kind = RT_KEYS.get(key) or MC_KEYS[key]
     try:
         if kind is bool:
             if value.lower() not in ("true", "false", "on", "off", "yes", "no"):
@@ -450,9 +464,9 @@ def cmd_set(args):
     with open(DATA + "/.radios.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         reg = load()
-        if reg.get(serial, {}).get("role") != "meshcore":
-            die("stick %s is not assigned to meshcore; nothing changed" % serial, 5)
-        d = os.path.join(MC_DIR, serial)
+        if reg.get(serial, {}).get("role") != role_needed:
+            die("stick %s is not assigned to %s; nothing changed" % (serial, role_needed), 5)
+        d = os.path.join(RT_DIR if role_needed == "reticulum" else MC_DIR, serial)
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, "settings.json")
         try:
@@ -471,7 +485,7 @@ def cmd_set(args):
         os.chmod(path + ".new", 0o644)
         os.replace(path + ".new", path)
         apply(reg)
-    print("%s: %s set; the MeshCore node restarts with it" % (serial, key))
+    print("%s: %s set; the %s node restarts with it" % (serial, key, "Reticulum" if role_needed == "reticulum" else "MeshCore"))
     return 0
 
 
