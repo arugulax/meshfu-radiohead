@@ -134,6 +134,7 @@ chk "transmit target enabled, blocked by the dark flag" sh -c "grep -qx 'Conditi
 chk "saved dark state is applied at every start" grep -qx 'ExecStart=/usr/local/sbin/radiohead-dark boot' "$M/etc/systemd/system/radiohead-roles.service"
 chk "image does not ship dark"                not ls "$M/data/radiohead/dark" "$M/data/radiohead/dark-wifi"
 chk "Wi-Fi always uses the real hardware address" grep -qx 'wifi.cloned-mac-address=permanent' "$M/etc/NetworkManager/conf.d/10-radiohead.conf"
+chk "Wi-Fi never gives up after failed joins" grep -qx 'connection.auth-retries=0' "$M/etc/NetworkManager/conf.d/10-radiohead.conf"
 chk "no access-point (hotspot) profile anywhere" not grep -rqE 'mode=ap' "$M/etc/NetworkManager" "$M/etc/radiohead"
 chk "admin may run commands without a password prompt (a managing server drives it)" grep -qx 'radiohead ALL=(ALL) NOPASSWD: ALL' "$M/etc/sudoers.d/010-radiohead"
 

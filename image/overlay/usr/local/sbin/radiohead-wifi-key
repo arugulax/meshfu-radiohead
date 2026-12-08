@@ -35,6 +35,7 @@ type=wifi
 autoconnect=true
 autoconnect-priority=10
 autoconnect-retries=0
+auth-retries=0
 
 [wifi]
 mode=infrastructure

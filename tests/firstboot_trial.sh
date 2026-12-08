@@ -36,6 +36,7 @@ chk "Wi-Fi switch saved as on"              grep -qx 'WirelessEnabled=true' $M/v
 chk "SSH host keys created"                 test -s $M/etc/ssh/ssh_host_ed25519_key
 chk "Wi-Fi profile written, private"        sh -c "[ \$(stat -c %a:%u $M/data/radiohead/nm/wifi.nmconnection) = 600:0 ]"
 chk "Wi-Fi profile has the network name and key" sh -c "grep -qx 'ssid=trial-net' $M/data/radiohead/nm/wifi.nmconnection && grep -qx 'psk=correct horse battery' $M/data/radiohead/nm/wifi.nmconnection"
+chk "Wi-Fi profile keeps retrying after failed joins" grep -qx 'auth-retries=0' $M/data/radiohead/nm/wifi.nmconnection
 chk "Wi-Fi key erased from the boot partition" grep -qx 'WIFI_PSK=' $M/boot/firmware/radiohead.conf
 chk "management set is the server plus the given network" grep -qx 'elements = { 192.168.50.10, 192.168.50.0/24 }' $M/etc/radiohead/nft-mgmt.nft
 chk "server address recorded"               grep -qx 192.168.50.10 $M/etc/radiohead/server-addr
