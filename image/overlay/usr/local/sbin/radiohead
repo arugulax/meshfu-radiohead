@@ -234,6 +234,9 @@ RT_CONFIG = """# Written by `radiohead assign`; changes here are overwritten.
   [[LoRa stick]]
     type = LoRaDaemonInterface
     enabled = Yes
+    # gateway: a radio node asking for the way to something beyond this box (a propagation node or a server
+    # behind the MeshFu link) gets it found for it; in the default mode only ways already known are answered.
+    mode = gateway
     band = 915
     conf_socket = /run/radiohead-loraham-{serial}/loraconf-rns.sock
     data_socket = /run/radiohead-loraham-{serial}/loraf-rns.sock
