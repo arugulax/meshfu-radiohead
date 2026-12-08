@@ -213,11 +213,18 @@ def firewall(reg):
         server = ""
     if not re.match(r"^\d+\.\d+\.\d+\.\d+$", server):
         server = ""
-    script = "flush set inet radiohead mesh_tcp\nflush set inet radiohead mesh_tcp_mgmt\nflush set inet radiohead server4\n"
-    if server:
-        script += "add element inet radiohead server4 { %s }\n" % server
-    if ports:
-        script += "add element inet radiohead %s { %s }\n" % ("mesh_tcp" if server else "mesh_tcp_mgmt", ", ".join(str(p) for p in ports))
+    have = run("nft", "list", "table", "inet", "radiohead").stdout
+    if "set server4" not in have or "set mesh_tcp_mgmt" not in have:
+        # an older image's firewall: one set of mesh ports (open to the address it was built with); keep to that
+        script = "flush set inet radiohead mesh_tcp\n"
+        if ports:
+            script += "add element inet radiohead mesh_tcp { %s }\n" % ", ".join(str(p) for p in ports)
+    else:
+        script = "flush set inet radiohead mesh_tcp\nflush set inet radiohead mesh_tcp_mgmt\nflush set inet radiohead server4\n"
+        if server:
+            script += "add element inet radiohead server4 { %s }\n" % server
+        if ports:
+            script += "add element inet radiohead %s { %s }\n" % ("mesh_tcp" if server else "mesh_tcp_mgmt", ", ".join(str(p) for p in ports))
     p = subprocess.run(["nft", "-f", "-"], input=script, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if p.returncode != 0:
         print("warning: firewall not updated: " + p.stdout.strip(), file=sys.stderr)
